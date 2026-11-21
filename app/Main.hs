@@ -6,8 +6,8 @@ module Main where
 
 import qualified Data.ByteString.Char8 as BS
 import Data.Maybe (fromJust, isNothing, fromMaybe)
-import Control.Monad ( replicateM_, unless, forM_, when )
-import Data.List (group, sort, minimumBy, elemIndex, sortBy, findIndices, maximumBy, findIndex, foldl', scanl', elemIndices, find, groupBy, isPrefixOf, tails, transpose)
+import Control.Monad ( replicateM_, unless, forM_, when, replicateM, filterM )
+import Data.List (group, sort, minimumBy, elemIndex, sortBy, findIndices, maximumBy, findIndex, foldl', scanl', elemIndices, find, groupBy, isPrefixOf, tails, transpose, zip5)
 import qualified Data.Vector.Mutable as MV
 import qualified Data.Vector.Unboxed.Mutable as MUV
 import qualified Data.Vector as V
@@ -46,40 +46,32 @@ chunk :: Int -> [a] -> [[a]]
 chunk _ [] = []
 chunk n xs = take n xs : chunk n (drop n xs)
 
-binSearch :: UV.Vector Int -> (Int -> Int) -> Int -> (Pair, Pair)
+b2s :: Bool -> String
+b2s True = "Yes"
+b2s False = "No"
+
+binSearch :: UV.Unbox a => UV.Vector a -> (a -> Int) -> Int -> Pair
 binSearch v p k
-    | mini == GT = ((-1,-1), (-1,-1))
-    | maxi == LT = ((len,len), (len,len))
-    | otherwise = (left, right)
-        where
-            [mini, maxi] = map ((`compare` k) . p) [UV.head v, UV.last v]
-            len = UV.length v
+    | UV.null v = (0,0)
+    | p (UV.head v) > k = (0,0)
+    | p (UV.last v) < k = (n,n)
+    | otherwise = (lower 0 n, upper 0 n)
+    where
+        n = UV.length v
 
-            left = le (0, len-1)
-            right = re (0, len-1)
+        lower l r
+            | l == r = l
+            | p (v UV.! mid) < k = lower (mid+1) r
+            | otherwise = lower l mid
+            where
+                mid = div (l+r) 2
 
-            le :: Pair -> Pair
-            le (l, r)
-                | mini == EQ = (-1, 0)
-                | r - l <= 1 = (l, r)
-                | otherwise = if midVal < k
-                    then le (mid, r)
-                    else le (l, mid)
-                    where
-                        mid = div (l + r) 2
-                        midVal = p $ v UV.! mid
-
-            re :: Pair -> Pair
-            re (l, r)
-                | maxi == EQ = (len-1, len)
-                | r - l <= 1 = (l, r)
-                | otherwise = if midVal > k
-                    then re (l, mid)
-                    else re (mid, r)
-                    where
-                        mid = div (l + r) 2
-                        midVal = p $ v UV.! mid
-
+        upper l r
+            | l == r = l
+            | p (v UV.! mid) > k = upper l mid
+            | otherwise = upper (mid+1) r
+            where
+                mid = div (l+r) 2
 
 -- Deque
 data Deque s a = Deque {
@@ -245,7 +237,14 @@ updateSegTree seg i x = do
     MUV.write tree k x
     go k
 
--- get query [ql, qr)
+modifySegTree :: UV.Unbox a => SegTree s a -> (a -> a) -> Int -> ST s ()
+modifySegTree seg f i = do
+    let k = segSize seg + i
+
+    x <- MUV.read (segTree seg) k
+    updateSegTree seg i (f x)
+
+-- getLine query [ql, qr)
 querySegTree :: UV.Unbox a => SegTree s a -> Pair -> ST s a
 querySegTree seg (ql, qr) = go 1 0 size
     where
@@ -266,18 +265,18 @@ querySegTree seg (ql, qr) = go 1 0 size
                 pure $ op x y
 
 -- CSR Graph
-data Graph = Graph {
-    adj :: UV.Vector Int,
+data Graph a = Graph {
+    adj :: UV.Vector a,
     offset :: UV.Vector Int
 }
 
-newGraph :: V.Vector [Int] -> Graph
+newGraph :: UV.Unbox a => V.Vector [a] -> Graph a
 newGraph g = Graph {..}
     where
         adj = UV.fromList $ concat $ V.toList g
         offset = UV.fromList $ scanl' (+) 0 $ map length $ V.toList g
 
-neighbors :: Graph -> Int -> UV.Vector Int
+neighbors :: UV.Unbox a => Graph a -> Int -> UV.Vector a
 neighbors Graph {..} v = UV.slice l (r - l) adj
     where
         l = offset UV.! v
@@ -311,7 +310,61 @@ prime n = runST $ do
     g 2
     UV.findIndices id <$> UV.freeze muv
 
+vid :: Int -> Int -> Int
+vid a b = div a b + if mod a b == 0 then 0 else 1
+
 -- This is a template I use for AtCoder contests. The source code is available at https://github.com/pinattutaro/atcoder. -------------------------------------------------------------------------------------------------------------------
 
+f :: Int -> Int -> Graph Pair -> Int
+f n m gph = runST $ do
+    -- vis <- MUV.replicate n 0 :: ST s (MUV.MVector s Int)
+    vis <- MUV.replicate (2*n + 2) (-1) :: ST s (MUV.MVector s Int)
+    -- dis <- MUV.replicate (n+1) 0 :: ST s (MUV.MVector s Int)
+
+    que <- newDeque m :: ST s (Deque s (Pair, Int))
+    enQue ((1,-1),0) que
+
+    ans <- newSTRef (-1)
+
+    let bfs = isEmpty que >>= \b -> unless b $ do
+            ((p,c),d) <- deQue que
+
+            if p == n 
+                then writeSTRef ans d
+                else do
+                    nexts <- neighbors gph p
+                        |>> UV.filterM (\(x,y) -> do
+                                f <- MUV.read vis (2*x)
+                                s <- MUV.read vis (2*x + 1)
+                                if y == c 
+                                    then return False
+                                    else if f == -1
+                                        then do
+                                            MUV.write vis (2*x) p
+                                            return True
+                                        else if s == -1 && f /= p
+                                            then do
+                                                MUV.write vis (2*x+1) p
+                                                return True
+                                            else return False
+                            )
+
+                    UV.forM_ nexts $ \x -> do
+                        enQue (x,d+1) que
+
+                    bfs
+
+    bfs
+    readSTRef ans
+
 main :: IO()
-main = putStrLn "hello haskell world!!"
+main = do
+    [n,m] <- map readInt . BS.words <$> BS.getLine
+    
+    mv <- MV.replicate (n+1) ([] :: [Pair])
+    replicateM_ m $ do
+        [u,v,c] <- map readInt . BS.words <$> BS.getLine
+        MV.modify mv ((v,c):) u
+
+    gph <- newGraph <$> V.freeze mv
+    print $ f n m gph
