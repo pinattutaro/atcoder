@@ -1,12 +1,13 @@
 {-# LANGUAGE TupleSections #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE NamedFieldPuns #-}
+{-# LANGUAGE LambdaCase #-}
 
 module Main where
 
 import qualified Data.ByteString.Char8 as BS
 import Data.Maybe (fromJust, isNothing, fromMaybe)
-import Control.Monad ( replicateM_, unless, forM_, when, replicateM, filterM )
+import Control.Monad ( replicateM_, unless, forM, forM_, when, replicateM, filterM )
 import Data.List (group, sort, minimumBy, elemIndex, sortBy, findIndices, maximumBy, findIndex, foldl', scanl', elemIndices, find, groupBy, isPrefixOf, tails, transpose, zip5)
 import qualified Data.Vector.Mutable as MV
 import qualified Data.Vector.Unboxed.Mutable as MUV
@@ -17,7 +18,7 @@ import Data.Sequence (Seq((:<|), (:|>)), (|>), (><))
 import Control.Monad.ST (runST, ST, RealWorld)
 import Data.STRef ( modifySTRef, newSTRef, readSTRef, writeSTRef, STRef )
 import Text.Printf (printf)
-import Data.Ord (comparing, Down (Down))
+import Data.Ord (comparing, Down (Down), compare)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.HashMap.Strict as HM
 import qualified Data.HashSet as HS
@@ -50,6 +51,7 @@ b2s :: Bool -> String
 b2s True = "Yes"
 b2s False = "No"
 
+-- [a,b)
 binSearch :: UV.Unbox a => UV.Vector a -> (a -> Int) -> Int -> Pair
 binSearch v p k
     | UV.null v = (0,0)
@@ -69,6 +71,23 @@ binSearch v p k
         upper l r
             | l == r = l
             | p (v UV.! mid) > k = upper l mid
+            | otherwise = upper (mid+1) r
+            where
+                mid = div (l+r) 2
+
+binSearchRange :: Ord b => V.Vector a -> (a -> b) -> Pair -> b -> Pair
+binSearchRange v p (initL, initR) k = (lower initL initR, upper initL initR)
+    where
+        lower l r
+            | l == r = l
+            | p (v V.! mid) < k = lower (mid+1) r
+            | otherwise = lower l mid
+            where
+                mid = div (l+r) 2
+
+        upper l r
+            | l == r = l
+            | p (v V.! mid) > k = upper l mid
             | otherwise = upper (mid+1) r
             where
                 mid = div (l+r) 2
@@ -131,19 +150,19 @@ pop_ Deque {..} = do
     b <- readSTRef back
     writeSTRef back (b - 1)
 
-isEmpty :: Deque s a -> ST s Bool
-isEmpty Deque {..} = do
+emptyDeque :: Deque s a -> ST s Bool
+emptyDeque Deque {..} = do
     f <- readSTRef front
     b <- readSTRef back
     return (f == b)
 
-clear :: Deque s a -> ST s ()
-clear Deque {..} = do
+clearDeque :: Deque s a -> ST s ()
+clearDeque Deque {..} = do
     writeSTRef front 0
     writeSTRef back 0
 
-copyData :: UV.Unbox a => Deque s a -> ST s (UV.Vector a)
-copyData Deque {..} = do
+copyDeque :: UV.Unbox a => Deque s a -> ST s (UV.Vector a)
+copyDeque Deque {..} = do
     f <- readSTRef front
     b <- readSTRef back
     let len = b - f
@@ -153,8 +172,8 @@ copyData Deque {..} = do
         MUV.write v i x
     UV.freeze v
 
-long :: UV.Unbox a => Deque s a -> ST s Int
-long Deque {..} = do
+lengthDeque :: UV.Unbox a => Deque s a -> ST s Int
+lengthDeque Deque {..} = do
     f <- readSTRef front
     b <- readSTRef back
     return (b - f)
@@ -184,6 +203,15 @@ deHeap Heap {..} = do
     (i, res) <- querySegTree heapSeg (0,heapSize)
     updateSegTree heapSeg i (segId heapSeg)
     return res
+
+clearHeap :: (UV.Unbox a, Eq a) => Heap s a -> ST s ()
+clearHeap heap@Heap {..} = do
+    let clearHeap' = emptyHeap heap >>= \b -> unless b $ do
+            _ <- deHeap heap
+            clearHeap'
+
+    clearHeap'
+    writeSTRef heapBack 0
 
 emptyHeap :: (UV.Unbox a, Eq a) => Heap s a -> ST s Bool
 emptyHeap Heap {..} = do
@@ -282,6 +310,55 @@ neighbors Graph {..} v = UV.slice l (r - l) adj
         l = offset UV.! v
         r = offset UV.! (v + 1)
 
+-- mutable CSR
+data CSR s a = CSR {
+    csrAdj :: MUV.MVector s a,
+    csrOffset :: UV.Vector Int
+}
+
+replicateCSR :: UV.Unbox a => UV.Vector Int -> ST s (CSR s a)
+replicateCSR ls = do
+    let offs = UV.scanl (+) 0 ls
+    -- adj <- MUV.replicate (UV.last offs) e
+    adj <- MUV.new (UV.last offs)
+    pure $ CSR {csrAdj = adj, csrOffset = offs}
+
+readCSR :: UV.Unbox a => CSR s a -> Int -> Int -> ST s a
+readCSR CSR {.. } i j = MUV.read csrAdj (csrOffset UV.! i + j)
+
+readCSRRow :: UV.Unbox a => CSR s a -> Int -> ST s (UV.Vector a)
+readCSRRow CSR {.. } i = do
+    let l = csrOffset UV.! i
+        r = csrOffset UV.! (i + 1)
+    UV.freeze $ MUV.slice l (r - l) csrAdj
+
+writeCSR :: UV.Unbox a => CSR s a -> Int -> Int -> a -> ST s ()
+writeCSR CSR {.. } i j = MUV.write csrAdj (csrOffset UV.! i + j)
+
+writeCSRRow :: UV.Unbox a => CSR s a -> Int -> UV.Vector a -> ST s ()
+writeCSRRow CSR {.. } i vec = do
+    let l = csrOffset UV.! i
+        r = csrOffset UV.! (i + 1)
+    forM_ [0 .. r - l - 1] $ \j -> MUV.write csrAdj (l + j) (vec UV.! j)
+
+modifyCSR :: UV.Unbox a => CSR s a -> (a -> a) -> Int -> Int -> ST s ()
+modifyCSR csr f i j = do
+    x <- readCSR csr i j
+    writeCSR csr i j (f x)
+
+modifyCSRRow :: UV.Unbox a => CSR s a -> (a -> a) -> Int -> ST s ()
+modifyCSRRow csr f i = do
+    vec <- readCSRRow csr i
+    writeCSRRow csr i (UV.map f vec)
+
+vector2CSR :: UV.Unbox a => V.Vector [a] -> ST s (CSR s a)
+vector2CSR vec = do
+    let ls = V.map length vec
+    csr@CSR {.. } <- replicateCSR (UV.fromList $ V.toList ls)
+    forM_ (zip [0 .. ] (concat $ V.toList vec)) $ uncurry (MUV.write csrAdj)
+    pure csr
+
+
 (.:) :: (c -> d) -> (a -> b -> c) -> a -> b -> d
 (.:) f g x y = f $ g x y
 
@@ -315,56 +392,5 @@ vid a b = div a b + if mod a b == 0 then 0 else 1
 
 -- This is a template I use for AtCoder contests. The source code is available at https://github.com/pinattutaro/atcoder. -------------------------------------------------------------------------------------------------------------------
 
-f :: Int -> Int -> Graph Pair -> Int
-f n m gph = runST $ do
-    -- vis <- MUV.replicate n 0 :: ST s (MUV.MVector s Int)
-    vis <- MUV.replicate (2*n + 2) (-1) :: ST s (MUV.MVector s Int)
-    -- dis <- MUV.replicate (n+1) 0 :: ST s (MUV.MVector s Int)
-
-    que <- newDeque m :: ST s (Deque s (Pair, Int))
-    enQue ((1,-1),0) que
-
-    ans <- newSTRef (-1)
-
-    let bfs = isEmpty que >>= \b -> unless b $ do
-            ((p,c),d) <- deQue que
-
-            if p == n 
-                then writeSTRef ans d
-                else do
-                    nexts <- neighbors gph p
-                        |>> UV.filterM (\(x,y) -> do
-                                f <- MUV.read vis (2*x)
-                                s <- MUV.read vis (2*x + 1)
-                                if y == c 
-                                    then return False
-                                    else if f == -1
-                                        then do
-                                            MUV.write vis (2*x) p
-                                            return True
-                                        else if s == -1 && f /= p
-                                            then do
-                                                MUV.write vis (2*x+1) p
-                                                return True
-                                            else return False
-                            )
-
-                    UV.forM_ nexts $ \x -> do
-                        enQue (x,d+1) que
-
-                    bfs
-
-    bfs
-    readSTRef ans
-
 main :: IO()
-main = do
-    [n,m] <- map readInt . BS.words <$> BS.getLine
-    
-    mv <- MV.replicate (n+1) ([] :: [Pair])
-    replicateM_ m $ do
-        [u,v,c] <- map readInt . BS.words <$> BS.getLine
-        MV.modify mv ((v,c):) u
-
-    gph <- newGraph <$> V.freeze mv
-    print $ f n m gph
+main = putStrLn "hello haskell world!!"
